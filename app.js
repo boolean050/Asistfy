@@ -3,6 +3,67 @@ const { useState, useEffect } = React;
 // Cuenta del administrador en Firebase Authentication
 const CORREO_ADMIN = "coordinacion.fimeed05@gmail.com";
 
+// [NUEVO] === UTILIDADES DEL MODO "SELECCIONAR DÍAS" (días sueltos, no consecutivos) ===
+// Un evento por días sueltos guarda: diasSeleccionados: ["2026-12-03", "2026-12-10", ...]
+// (además de fecha = primer día y fechaFin = último día). Si el campo no existe, el evento funciona como siempre.
+const obtenerListaDias = (diasSeleccionados) =>
+  Array.isArray(diasSeleccionados)
+    ? [...new Set(diasSeleccionados.filter(Boolean))].sort()
+    : [];
+
+// Posición (1, 2, 3...) de una fecha dentro de los días elegidos. Devuelve 0 si ese día NO hay sesión.
+const numeroDiaSeleccionado = (diasSeleccionados, fechaISO) =>
+  obtenerListaDias(diasSeleccionados).indexOf(fechaISO) + 1;
+
+// Lista de fechas reales (YYYY-MM-DD) que cubre un evento, sea consecutivo o de días sueltos.
+const obtenerFechasDeEvento = (ev) => {
+  const sueltos = obtenerListaDias(ev?.diasSeleccionados);
+  if (sueltos.length > 0) return sueltos;
+  if (!ev || !ev.fecha) return [];
+  if (!ev.esMultiDia || !ev.fechaFin || ev.fechaFin <= ev.fecha) return [ev.fecha];
+  const fechas = [];
+  const cursor = new Date(`${ev.fecha}T00:00:00`);
+  const fin = new Date(`${ev.fechaFin}T00:00:00`);
+  while (cursor <= fin && fechas.length < 400) {
+    fechas.push(cursor.toLocaleDateString("en-CA"));
+    cursor.setDate(cursor.getDate() + 1);
+  }
+  return fechas;
+};
+
+// Al cambiar las fechas de un evento, mueve las asistencias a su nuevo número de día POR FECHA REAL.
+// Los días que ya no existen se descartan.
+const reacomodarDiasAsistidos = (diasAntes, fechasViejas, fechasNuevas) => [
+  ...new Set(
+    (diasAntes || [])
+      .map(Number)
+      .map((n) => fechasViejas[n - 1])
+      .filter(Boolean)
+      .map((f) => fechasNuevas.indexOf(f) + 1)
+      .filter((n) => n > 0),
+  ),
+].sort((a, b) => a - b);
+
+// Texto para las tarjetas: " y 10/12, 15/12" (vacío si el evento no es por días sueltos o solo tiene 1 día)
+const textoDiasExtra = (ev) => {
+  const lista = obtenerListaDias(ev?.diasSeleccionados);
+  if (lista.length < 2) return "";
+  const anioBase = lista[0].split("-")[0];
+  const resto = lista.slice(1).map((f) => {
+    const [a, m, d] = f.split("-");
+    return `${d}/${m}${a !== anioBase ? `/${a}` : ""}`;
+  });
+  return ` y ${resto.join(", ")}`;
+};
+
+// Mensaje cuando alguien escanea el QR un día en el que no hay sesión
+const mensajeSinSesionHoy = (diasSeleccionados, hoyISO) => {
+  const proximo = obtenerListaDias(diasSeleccionados).find((f) => f > hoyISO);
+  if (!proximo) return "📅 Hoy no hay sesión programada de este evento.";
+  const [a, m, d] = proximo.split("-");
+  return `📅 Hoy no hay sesión de este evento. La próxima es el ${d}/${m}/${a}.`;
+};
+
 // === COMPONENTE DINÁMICO DE ASISTENCIA PARA DOCENTES ===
 const BannerAsistenciaDinamico = ({ evento, numEmpleado }) => {
   const [asistioHoy, setAsistioHoy] = useState(false);
@@ -47,7 +108,11 @@ const BannerAsistenciaDinamico = ({ evento, numEmpleado }) => {
           if (docSnap.exists) {
             const data = docSnap.data();
             const fechaHoyLocal = new Date().toLocaleDateString("en-CA");
-            const diaDeHoyNumero = Number(
+            // [NUEVO] Por días sueltos: el número de día es la posición de hoy en la lista (0 = hoy no hay sesión)
+            const diaDeHoyNumero =
+              obtenerListaDias(evento.diasSeleccionados).length > 0
+                ? numeroDiaSeleccionado(evento.diasSeleccionados, fechaHoyLocal)
+                : Number(
               calcularDiasEvento(evento.fecha, fechaHoyLocal, evento.esMultiDia),
             );
 
@@ -93,6 +158,23 @@ const BannerAsistenciaDinamico = ({ evento, numEmpleado }) => {
     month: "2-digit",
     year: "numeric",
   });
+
+  // [NUEVO] ESTADO AZUL (Evento por días sueltos y hoy NO hay sesión)
+  const listaDiasSel = obtenerListaDias(evento?.diasSeleccionados);
+  if (!eventoAunNoInicia && listaDiasSel.length > 0 && !listaDiasSel.includes(hoyISO)) {
+    const proximo = listaDiasSel.find((f) => f > hoyISO);
+    const [pAnio, pMes, pDia] = proximo ? proximo.split("-") : [];
+    return (
+      <div className="w-full bg-sky-50 p-4 rounded-xl border border-sky-200 text-center flex flex-col justify-center shadow-inner transition-all duration-300">
+        <span className="font-semibold text-sky-800 text-sm mb-1">
+          Hoy no hay sesión de este evento.
+        </span>
+        <span className="font-black tracking-wide text-sky-700 drop-shadow-sm text-[0.90rem] sm:text-base">
+          {proximo ? `PRÓXIMA SESIÓN: ${pDia}/${pMes}/${pAnio}` : "NO HAY MÁS SESIONES PROGRAMADAS"}
+        </span>
+      </div>
+    );
+  }
 
   // 1. ESTADO AZUL (El evento aún no inicia — se evalúa antes que todo)
   if (eventoAunNoInicia) {
@@ -147,6 +229,140 @@ const BannerAsistenciaDinamico = ({ evento, numEmpleado }) => {
       <span className="font-black tracking-wide text-orange-600 drop-shadow-sm text-[0.90rem] sm:text-base">
         FAVOR DE CONFIRMAR ASISTENCIA MEDIANTE EL QR ENVIADO
       </span>
+    </div>
+  );
+};
+
+// [NUEVO] === CALENDARIO PARA ELEGIR VARIOS DÍAS SUELTOS (botón "Seleccionar Días") ===
+const CalendarioMultiDia = ({ diasSeleccionados, onChange, permitirPasado }) => {
+  const MESES = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"];
+  const MESES_CORTOS = ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"];
+  const DIAS_SEMANA = ["Dom", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb"];
+  const hoyISO = new Date().toLocaleDateString("en-CA");
+  const seleccionados = obtenerListaDias(diasSeleccionados);
+
+  // El calendario abre en el mes del primer día elegido (o en el mes actual)
+  const [vista, setVista] = useState(() => {
+    const [a, m] = (seleccionados[0] || hoyISO).split("-");
+    return { anio: Number(a), mes: Number(m) - 1 };
+  });
+
+  const huecosInicio = new Date(vista.anio, vista.mes, 1).getDay();
+  const diasEnMes = new Date(vista.anio, vista.mes + 1, 0).getDate();
+  const aISO = (dia) =>
+    `${vista.anio}-${String(vista.mes + 1).padStart(2, "0")}-${String(dia).padStart(2, "0")}`;
+
+  const alternarDia = (iso) => {
+    const nueva = seleccionados.includes(iso)
+      ? seleccionados.filter((f) => f !== iso)
+      : [...seleccionados, iso];
+    onChange(obtenerListaDias(nueva));
+  };
+
+  const moverMes = (delta) => {
+    const f = new Date(vista.anio, vista.mes + delta, 1);
+    setVista({ anio: f.getFullYear(), mes: f.getMonth() });
+  };
+
+  const etiquetaChip = (iso) => {
+    const [a, m, d] = iso.split("-");
+    return `${DIAS_SEMANA[new Date(a, m - 1, d).getDay()]} ${d} ${MESES_CORTOS[m - 1]} ${a}`;
+  };
+
+  return (
+    <div className="mt-4 max-w-sm mx-auto bg-white border border-sky-200 rounded-xl p-3 shadow-sm">
+      <div className="flex items-center justify-between mb-2">
+        <button
+          type="button"
+          onClick={() => moverMes(-1)}
+          aria-label="Mes anterior"
+          className="w-8 h-8 rounded-lg text-sky-700 text-lg font-bold hover:bg-sky-50 transition-colors"
+        >
+          ‹
+        </button>
+        <span className="text-sm font-bold text-gray-700">
+          {MESES[vista.mes]} {vista.anio}
+        </span>
+        <button
+          type="button"
+          onClick={() => moverMes(1)}
+          aria-label="Mes siguiente"
+          className="w-8 h-8 rounded-lg text-sky-700 text-lg font-bold hover:bg-sky-50 transition-colors"
+        >
+          ›
+        </button>
+      </div>
+
+      <div className="grid grid-cols-7 gap-1 text-center mb-1">
+        {DIAS_SEMANA.map((d) => (
+          <span key={d} className="text-[0.65rem] font-semibold text-gray-400">
+            {d}
+          </span>
+        ))}
+      </div>
+
+      <div className="grid grid-cols-7 gap-1">
+        {[...Array(huecosInicio)].map((_, i) => (
+          <span key={`hueco-${i}`} />
+        ))}
+        {[...Array(diasEnMes)].map((_, i) => {
+          const dia = i + 1;
+          const iso = aISO(dia);
+          const marcado = seleccionados.includes(iso);
+          const bloqueado = !permitirPasado && iso < hoyISO;
+          return (
+            <button
+              key={iso}
+              type="button"
+              disabled={bloqueado}
+              aria-pressed={marcado}
+              onClick={() => alternarDia(iso)}
+              className={`h-9 rounded-lg text-sm transition-colors ${
+                marcado
+                  ? "bg-sky-600 text-white font-bold shadow-sm"
+                  : bloqueado
+                    ? "text-gray-300 cursor-not-allowed"
+                    : "text-gray-700 hover:bg-sky-100"
+              } ${iso === hoyISO && !marcado ? "ring-1 ring-sky-300" : ""}`}
+            >
+              {dia}
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="mt-3 pt-3 border-t border-gray-100">
+        {seleccionados.length === 0 ? (
+          <p className="text-xs text-gray-400 text-center">
+            Toca los días del calendario para agregarlos.
+          </p>
+        ) : (
+          <>
+            <p className="text-xs font-semibold text-gray-500 mb-2">
+              {seleccionados.length}{" "}
+              {seleccionados.length === 1 ? "día seleccionado" : "días seleccionados"}
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {seleccionados.map((iso) => (
+                <span
+                  key={iso}
+                  className="inline-flex items-center gap-1 bg-sky-50 border border-sky-200 text-sky-800 text-xs font-bold pl-3 pr-1 py-1 rounded-full"
+                >
+                  {etiquetaChip(iso)}
+                  <button
+                    type="button"
+                    onClick={() => alternarDia(iso)}
+                    aria-label={`Quitar ${etiquetaChip(iso)}`}
+                    className="w-5 h-5 rounded-full text-sky-600 leading-none hover:bg-red-100 hover:text-red-600 transition-colors"
+                  >
+                    ✕
+                  </button>
+                </span>
+              ))}
+            </div>
+          </>
+        )}
+      </div>
     </div>
   );
 };
@@ -293,7 +509,9 @@ function App() {
   
 
   // === CÁLCULO DE DÍAS PARA EVENTOS MULTI-DÍA ===
-  const calcularDiasEvento = (fechaInicio, fechaFin, esMultiDia) => {
+  const calcularDiasEvento = (fechaInicio, fechaFin, esMultiDia, diasSeleccionados) => {
+    // [NUEVO] Por días sueltos: el total de días es la cantidad de fechas elegidas
+    if (obtenerListaDias(diasSeleccionados).length > 0) return obtenerListaDias(diasSeleccionados).length;
     if (!esMultiDia || !fechaFin || !fechaInicio) return 1;
     const inicio = new Date(`${fechaInicio}T00:00:00`);
     const fin = new Date(`${fechaFin}T00:00:00`);
@@ -328,11 +546,13 @@ function App() {
   };
 
   // === NUEVO: TRADUCTOR DE FECHAS (EJ. 2026-Ago-22) ===
-  const obtenerFechaFormateada = (fechaInicio, diaIndex) => {
+  const obtenerFechaFormateada = (fechaInicio, diaIndex, diasSeleccionados) => {
     if (!fechaInicio) return `DÍA ${diaIndex + 1}`;
-    const [year, month, day] = fechaInicio.split("-");
+    // [NUEVO] Por días sueltos: la columna N es la N-ésima fecha elegida (sin sumar días corridos)
+    const fechaSuelta = obtenerListaDias(diasSeleccionados)[diaIndex];
+    const [year, month, day] = (fechaSuelta || fechaInicio).split("-");
     const fecha = new Date(year, month - 1, day);
-    fecha.setDate(fecha.getDate() + diaIndex);
+    fecha.setDate(fecha.getDate() + (fechaSuelta ? 0 : diaIndex));
     const meses = [
       "Ene",
       "Feb",
@@ -499,6 +719,7 @@ function App() {
         horaFin: eventoViejo.horaFin || "",
         portada: eventoViejo.portada || "",
         esMultiDia: eventoViejo.esMultiDia || false,
+        diasSeleccionados: obtenerListaDias(eventoViejo.diasSeleccionados).length > 0 ? [] : undefined, // [NUEVO] conserva el modo "Seleccionar Días" con el calendario vacío
         tipo: eventoViejo.tipo || "publico",
       });
 
@@ -594,6 +815,7 @@ function App() {
         eventoSeleccionado.hora !== eventoActualizado.hora ||
         eventoSeleccionado.horaFin !== eventoActualizado.horaFin ||
         eventoSeleccionado.esMultiDia !== eventoActualizado.esMultiDia ||
+        JSON.stringify(eventoSeleccionado.diasSeleccionados || []) !== JSON.stringify(eventoActualizado.diasSeleccionados || []) ||
         eventoSeleccionado.portada !== eventoActualizado.portada
       ) {
         // Si el admin editó cualquier dato del evento, actualizamos la tarjeta en vivo
@@ -951,6 +1173,16 @@ function App() {
             return;
           }
 
+          // [NUEVO] Evento por días sueltos: solo se acepta el QR en los días elegidos
+          const hoyQR = new Date().toLocaleDateString("en-CA");
+          if (
+            obtenerListaDias(eventoData.diasSeleccionados).length > 0 &&
+            numeroDiaSeleccionado(eventoData.diasSeleccionados, hoyQR) === 0
+          ) {
+            reportarErrorQR(mensajeSinSesionHoy(eventoData.diasSeleccionados, hoyQR));
+            return;
+          }
+
           // Si el evento es interno, exige que el usuario esté específicamente en el Excel de invitados
           if (esInterno) {
             const docIdUnico = `${qrIdLimpio}_${inputLimpio}`;
@@ -1111,13 +1343,23 @@ function App() {
 
       // 2. Calculamos qué día es HOY (Forzamos a que sea NÚMERO)
       const fechaHoyLocal = new Date().toLocaleDateString("en-CA"); // YYYY-MM-DD
-      const diaEscaneado = Number(
+      // [NUEVO] Por días sueltos: el número de día es la posición de hoy en la lista (0 = hoy no hay sesión)
+      const esPorDiasSueltos = obtenerListaDias(eventoData.diasSeleccionados).length > 0;
+      const diaEscaneado = esPorDiasSueltos
+        ? numeroDiaSeleccionado(eventoData.diasSeleccionados, fechaHoyLocal)
+        : Number(
         calcularDiasEvento(
           eventoData.fecha,
           fechaHoyLocal,
           eventoData.esMultiDia,
         ),
       );
+      if (esPorDiasSueltos && diaEscaneado === 0) {
+        alert(mensajeSinSesionHoy(eventoData.diasSeleccionados, fechaHoyLocal));
+        setCargando(false);
+        cerrarSesion();
+        return;
+      }
 
       // BLINDAJE: Limpiamos espacios basura del número de empleado
       const numLimpio = String(numEmpleado).trim();
@@ -1148,6 +1390,7 @@ function App() {
           const fechaExacta = obtenerFechaFormateada(
             eventoData.fecha,
             diaEscaneado - 1,
+            eventoData.diasSeleccionados,
           );
 
           // 3. Encendemos el popup
@@ -1473,6 +1716,14 @@ function App() {
 
   const guardarEvento = async (e) => {
     e.preventDefault();
+
+    // [NUEVO] Modo "Seleccionar Días": se necesita al menos un día elegido en el calendario
+    const modoSeleccionDias = Array.isArray(formEvento.diasSeleccionados);
+    const diasOrdenados = modoSeleccionDias ? obtenerListaDias(formEvento.diasSeleccionados) : [];
+    if (modoSeleccionDias && diasOrdenados.length === 0) {
+      alert("Selecciona al menos un día en el calendario.");
+      return;
+    }
     if (!formEvento.titulo || !formEvento.fecha || !formEvento.descripcion) {
       alert("Por favor completa el título, la fecha y la descripción corta.");
       return;
@@ -1523,15 +1774,7 @@ function App() {
       }
     }
     
-    // MODIFICACIÓN: Ahora pide confirmación para AMBOS tipos de evento, avisando del borrado.
-    if (editandoEventoId) {
-      const confirmacion = window.confirm(
-        formEvento.tipo === "interno"
-          ? "⚠️ Al modificar este evento interno, se borrará la lista de invitados actual y deberás volver a subirla. ¿Deseas continuar?"
-          : "⚠️ Al modificar este evento, se borrarán las pre-asistencias actuales. ¿Deseas continuar?"
-      );
-      if (!confirmacion) return;
-    }
+    // [CAMBIO] Ya no se pide confirmación de borrado: al editar se CONSERVAN los invitados y las asistencias.
     
     setCargando(true);
 
@@ -1541,6 +1784,49 @@ function App() {
 
     try {
       if (editandoEventoId) {
+        // [NUEVO] Si el evento usa (o usaba) "Seleccionar Días" y cambiaron las fechas, se reacomodan
+        // las asistencias por FECHA REAL para que ninguna marca se mueva de día por error.
+        const eventoViejo = [...listaEventos, ...listaEventosInternos].find(
+          (ev) => ev.id === editandoEventoId,
+        );
+        const fechasViejas = obtenerFechasDeEvento(eventoViejo);
+        const fechasNuevas = obtenerFechasDeEvento({
+          fecha: formEvento.fecha,
+          fechaFin: formEvento.fechaFin,
+          esMultiDia: formEvento.esMultiDia,
+          diasSeleccionados: diasOrdenados,
+        });
+        const usabaSeleccion = obtenerListaDias(eventoViejo?.diasSeleccionados).length > 0;
+        const actualizacionesAsistencia = [];
+        if (
+          eventoViejo &&
+          (usabaSeleccion || modoSeleccionDias) &&
+          JSON.stringify(fechasViejas) !== JSON.stringify(fechasNuevas)
+        ) {
+          const asisSnap = await db
+            .collection("asistencias")
+            .where("eventoId", "==", editandoEventoId)
+            .get();
+          let marcasPerdidas = 0;
+          asisSnap.docs.forEach((docAsis) => {
+            const diasAntes = (docAsis.data().diasAsistidos || []).map(Number);
+            const diasDespues = reacomodarDiasAsistidos(diasAntes, fechasViejas, fechasNuevas);
+            marcasPerdidas += diasAntes.length - diasDespues.length;
+            if (JSON.stringify([...diasAntes].sort((a, b) => a - b)) !== JSON.stringify(diasDespues)) {
+              actualizacionesAsistencia.push({ ref: docAsis.ref, dias: diasDespues });
+            }
+          });
+          if (
+            marcasPerdidas > 0 &&
+            !window.confirm(
+              `⚠️ Quitaste días que ya tienen ${marcasPerdidas} asistencia(s) registrada(s). Esas marcas se perderán. ¿Deseas continuar?`,
+            )
+          ) {
+            setCargando(false);
+            return;
+          }
+        }
+
         await db
           .collection(coleccionDestino)
           .doc(editandoEventoId)
@@ -1552,31 +1838,22 @@ function App() {
             hora: formEvento.hora,
             horaFin: formEvento.horaFin || "", 
             esMultiDia: formEvento.esMultiDia || false, 
+            diasSeleccionados: diasOrdenados, // [NUEVO]
             portada: formEvento.portada,
             tipo: formEvento.tipo,
           });
           
-        // MODIFICACIÓN: Ya no filtramos por tipo, ahora borramos las pre-asistencias de CUALQUIER evento editado.
-        const snapshotPre = await db
-          .collection("pre_asistencias")
-          .where("eventoId", "==", editandoEventoId)
-          .get();
-        if (!snapshotPre.empty) {
-          const CHUNK_SIZE = 490;
-          for (let i = 0; i < snapshotPre.docs.length; i += CHUNK_SIZE) {
-            const chunk = snapshotPre.docs.slice(i, i + CHUNK_SIZE);
-            const batch = db.batch();
-            chunk.forEach((doc) => batch.delete(doc.ref));
-            await batch.commit();
-          }
+        // [NUEVO] Aplicamos el reacomodo de asistencias calculado arriba (solo si cambiaron los días)
+        for (let i = 0; i < actualizacionesAsistencia.length; i += 490) {
+          const batchAsis = db.batch();
+          actualizacionesAsistencia
+            .slice(i, i + 490)
+            .forEach((a) => batchAsis.update(a.ref, { diasAsistidos: a.dias }));
+          await batchAsis.commit();
         }
-        
-        // MODIFICACIÓN: Mensaje adaptado para recordarle al admin subir la lista de nuevo
-        alert(
-          formEvento.tipo === "interno"
-            ? "✅ Evento interno actualizado. La lista de invitados fue borrada, por favor súbela nuevamente."
-            : "✅ ¡Evento actualizado y pre-asistencias reiniciadas con éxito!",
-        );
+
+        // [CAMBIO] Ya NO se borran las pre-asistencias / lista de invitados al editar.
+        alert("✅ Evento actualizado. Los invitados y las asistencias se conservaron.");
       } else {
         await db.collection(coleccionDestino).add({
           titulo: formEvento.titulo,
@@ -1586,6 +1863,7 @@ function App() {
           hora: formEvento.hora,
           horaFin: formEvento.horaFin || "", 
           esMultiDia: formEvento.esMultiDia || false, 
+          diasSeleccionados: diasOrdenados, // [NUEVO]
           portada: formEvento.portada,
           tipo: formEvento.tipo || "publico",
           creado: firebase.firestore.FieldValue.serverTimestamp(),
@@ -2056,6 +2334,7 @@ function App() {
       horaFin: evento.horaFin || "", // Agregado
       portada: evento.portada || "",
       esMultiDia: evento.esMultiDia || false, // Agregado
+      diasSeleccionados: obtenerListaDias(evento.diasSeleccionados).length > 0 ? obtenerListaDias(evento.diasSeleccionados) : undefined, // [NUEVO]
       tipo: evento.tipo || "publico",
     });
     setEditandoEventoId(evento.id);
@@ -2282,6 +2561,7 @@ function App() {
         evento.fecha,
         evento.fechaFin,
         evento.esMultiDia,
+        evento.diasSeleccionados,
       );
 
       // Usamos directorioActual que ya está blindado
@@ -2301,6 +2581,7 @@ function App() {
           const nombreColumna = obtenerFechaFormateada(
             evento.fecha,
             i - 1,
+            evento.diasSeleccionados,
           ).toUpperCase();
           fila[nombreColumna] = asisDict[idLimpio]?.includes(i) ? "SI" : "NO";
         }
@@ -2328,6 +2609,7 @@ function App() {
       eventoSeleccionado.fecha,
       eventoSeleccionado.fechaFin,
       eventoSeleccionado.esMultiDia,
+        eventoSeleccionado.diasSeleccionados,
     );
 
     const maestrosAExportar = maestrosFiltradosAsistencia.filter((maestro) =>
@@ -2354,6 +2636,7 @@ function App() {
         const nombreColumna = obtenerFechaFormateada(
           eventoSeleccionado.fecha,
           i - 1,
+          eventoSeleccionado.diasSeleccionados,
         ).toUpperCase();
         fila[nombreColumna] = asistio ? "SI" : "NO";
       }
@@ -2379,7 +2662,7 @@ function App() {
         encabezadosPDF.push("PRE-ASISTENCIA");
       for (let i = 1; i <= numDias; i++)
         encabezadosPDF.push(
-          obtenerFechaFormateada(eventoSeleccionado.fecha, i - 1).toUpperCase(),
+          obtenerFechaFormateada(eventoSeleccionado.fecha, i - 1, eventoSeleccionado.diasSeleccionados).toUpperCase(),
         );
 
       const cuerpoPDF = datosExportar.map((d) => {
@@ -2392,6 +2675,7 @@ function App() {
             obtenerFechaFormateada(
               eventoSeleccionado.fecha,
               i - 1,
+              eventoSeleccionado.diasSeleccionados,
             ).toUpperCase()
             ],
           );
@@ -3086,9 +3370,9 @@ function App() {
                             </h3>
                             <p className="text-gray-500 text-xs mt-1">
                               📅 {evento.fecha}{" "}
-                              {evento.esMultiDia && evento.fechaFin
+                              {evento.esMultiDia && evento.fechaFin && obtenerListaDias(evento.diasSeleccionados).length === 0
                                 ? `al ${evento.fechaFin}`
-                                : ""}{" "}
+                                : textoDiasExtra(evento)}{" "}
                               • {evento.hora || "Por definir"}{" "}
                               {evento.horaFin ? `- ${evento.horaFin}` : ""}
                             </p>
@@ -3326,6 +3610,7 @@ function App() {
                         eventoSeleccionado.fecha,
                         eventoSeleccionado.fechaFin,
                         eventoSeleccionado.esMultiDia,
+        eventoSeleccionado.diasSeleccionados,
                       )
                       : 1;
 
@@ -3353,6 +3638,7 @@ function App() {
                                   {obtenerFechaFormateada(
                                     eventoSeleccionado.fecha,
                                     index,
+                                    eventoSeleccionado.diasSeleccionados,
                                   ).toUpperCase()}
                                 </th>
                               ))}
@@ -4095,15 +4381,15 @@ function App() {
               </div>
               <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6 md:p-8">
                 <form onSubmit={guardarEvento} className="space-y-5">
-                  {/* SELECTOR DE DURACIÓN (CON BRILLO AL CLONAR) */}
-                  {formEvento.tipo === "interno" && (
+                  {/* SELECTOR DE DURACIÓN (CON BRILLO AL CLONAR) — [NUEVO] ahora visible en eventos públicos e internos */}
+                  {formEvento && (
                     <div
                       className={`p-4 rounded-xl border transition-all mb-2 ${resaltarFechas ? "bg-orange-50 border-orange-400 ring-4 ring-orange-400 animate-pulse shadow-lg" : "bg-sky-50 border-sky-100"}`}
                     >
                       <label className="block text-sm font-bold text-gray-700 mb-3 text-center">
-                        ¿Cuál es la duración de esta reunión?
+                        ¿Cuál es la duración de este evento?
                       </label>
-                      <div className="flex justify-center gap-3">
+                      <div className="flex flex-wrap justify-center gap-3">
                         <button
                           type="button"
                           onClick={() =>
@@ -4112,6 +4398,7 @@ function App() {
                               esMultiDia: false,
                               fechaFin: "",
                               horaFin: "",
+                              diasSeleccionados: undefined,
                             })
                           }
                           className={`px-5 py-2 rounded-lg font-bold text-sm transition-all ${!formEvento.esMultiDia ? "bg-sky-600 text-white shadow-md" : "bg-white text-gray-500 border border-gray-200 hover:bg-gray-50"}`}
@@ -4121,13 +4408,47 @@ function App() {
                         <button
                           type="button"
                           onClick={() =>
-                            setFormEvento({ ...formEvento, esMultiDia: true })
+                            setFormEvento({ ...formEvento, esMultiDia: true, diasSeleccionados: undefined })
                           }
-                          className={`px-5 py-2 rounded-lg font-bold text-sm transition-all ${formEvento.esMultiDia ? "bg-sky-600 text-white shadow-md" : "bg-white text-gray-500 border border-gray-200 hover:bg-gray-50"}`}
+                          className={`px-5 py-2 rounded-lg font-bold text-sm transition-all ${(formEvento.esMultiDia && !Array.isArray(formEvento.diasSeleccionados)) ? "bg-sky-600 text-white shadow-md" : "bg-white text-gray-500 border border-gray-200 hover:bg-gray-50"}`}
                         >
                           🗓️ Varios Días
                         </button>
+                        {/* [NUEVO] BOTÓN SELECCIONAR DÍAS */}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setFormEvento({
+                              ...formEvento,
+                              esMultiDia: true,
+                              diasSeleccionados: Array.isArray(formEvento.diasSeleccionados)
+                                ? formEvento.diasSeleccionados
+                                : formEvento.fecha
+                                  ? [formEvento.fecha]
+                                  : [],
+                            })
+                          }
+                          className={`px-5 py-2 rounded-lg font-bold text-sm transition-all ${Array.isArray(formEvento.diasSeleccionados) ? "bg-sky-600 text-white shadow-md" : "bg-white text-gray-500 border border-gray-200 hover:bg-gray-50"}`}
+                        >
+                          📌 Seleccionar Días
+                        </button>
                       </div>
+                      {/* [NUEVO] CALENDARIO + FECHAS ELEGIDAS */}
+                      {Array.isArray(formEvento.diasSeleccionados) && (
+                        <CalendarioMultiDia
+                          diasSeleccionados={formEvento.diasSeleccionados}
+                          permitirPasado={Boolean(editandoEventoId)}
+                          onChange={(lista) =>
+                            setFormEvento({
+                              ...formEvento,
+                              diasSeleccionados: lista,
+                              esMultiDia: true,
+                              fecha: lista[0] || "",
+                              fechaFin: lista.length ? lista[lista.length - 1] : "",
+                            })
+                          }
+                        />
+                      )}
                     </div>
                   )}
 
@@ -4150,7 +4471,8 @@ function App() {
                   <div
                     className={`grid grid-cols-1 md:grid-cols-2 gap-4 p-3 rounded-xl transition-all ${resaltarFechas ? "bg-orange-50 border-2 border-orange-400 ring-4 ring-orange-400 animate-pulse shadow-lg" : ""}`}
                   >
-                    {/* FECHA INICIO */}
+                    {/* FECHA INICIO ([NUEVO] se oculta en el modo Seleccionar Días) */}
+                    {!Array.isArray(formEvento.diasSeleccionados) && (
                     <div>
                       <label className="block text-sm font-bold text-gray-700 mb-1">
                         {formEvento.esMultiDia
@@ -4171,9 +4493,10 @@ function App() {
                         required
                       />
                     </div>
+                    )}
 
                     {/* FECHA FIN */}
-                    {formEvento.esMultiDia && (
+                    {formEvento.esMultiDia && !Array.isArray(formEvento.diasSeleccionados) && (
                       <div>
                         <label className="block text-sm font-bold text-gray-700 mb-1">
                           Fecha Fin <span className="text-red-500">*</span>
@@ -4355,9 +4678,9 @@ function App() {
                           </h3>
                           <p className="text-gray-500 text-xs mt-1">
                             📅 {evento.fecha}{" "}
-                            {evento.esMultiDia && evento.fechaFin
+                            {evento.esMultiDia && evento.fechaFin && obtenerListaDias(evento.diasSeleccionados).length === 0
                               ? `al ${evento.fechaFin}`
-                              : ""}{" "}
+                              : textoDiasExtra(evento)}{" "}
                             • {evento.hora || "Por definir"}{" "}
                             {evento.horaFin ? `- ${evento.horaFin}` : ""}
                           </p>
@@ -4422,7 +4745,7 @@ function App() {
                             {evento.titulo}
                           </h3>
                           <p className="text-gray-500 text-xs mt-1">
-                            📅 {evento.fecha} • {evento.hora || "Por definir"}
+                            📅 {evento.fecha}{textoDiasExtra(evento)} • {evento.hora || "Por definir"}
                           </p>
                         </div>
                         <div className="mt-5 pt-3 border-t border-gray-100">
@@ -4490,7 +4813,7 @@ function App() {
                               {evento.titulo}
                             </h3>
                             <p className="text-gray-500 text-xs mt-1">
-                              📅 {evento.fecha} • {evento.hora || "Por definir"}
+                              📅 {evento.fecha}{textoDiasExtra(evento)} • {evento.hora || "Por definir"}
                             </p>
                             <p className="text-gray-600 text-sm mt-2 line-clamp-2">
                               {evento.descripcion}
@@ -4584,7 +4907,7 @@ function App() {
                   </h2>
                   <div className="flex items-center space-x-4 text-sm text-gray-500 mb-6 font-medium">
                     <span className="flex items-center bg-gray-50 px-3 py-1 rounded-full border border-gray-100">
-                      📅 {eventoSeleccionado.fecha}
+                      📅 {eventoSeleccionado.fecha}{textoDiasExtra(eventoSeleccionado)}
                     </span>
                     <span className="flex items-center bg-gray-50 px-3 py-1 rounded-full border border-gray-100">
                       ⏰ {eventoSeleccionado.hora || "Por definir"}
